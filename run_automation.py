@@ -1,18 +1,157 @@
+from __future__ import annotations
+
 import argparse
+import csv
 import datetime
+import io
+import json
 import os
+import re
 import subprocess
 import sys
 import time
 import urllib.parse
 from pathlib import Path
-import io
-import re
-import csv
 
 import boto3
 import pandas as pd
 from dotenv import load_dotenv
+
+DEFAULT_SCRAPPED_S3_PATH = (
+    "s3://mobavenue-simplismart-aws-s3-apse-sg/rtb/data/ml/device_features/scrapped_data/"
+)
+
+_MANUFACTURER_COL_ALIASES = frozenset(
+    {"device_manufacturer", "brand", "manufacturer", "device_maker"}
+)
+_MODEL_COL_ALIASES = frozenset({"device_model", "model", "model_name"})
+_ALL_DEVICE_ID_ALIASES = _MANUFACTURER_COL_ALIASES | _MODEL_COL_ALIASES
+
+
+def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
+    """Parse an s3://bucket/prefix URI into (bucket, normalized_folder_prefix)."""
+    parsed = urllib.parse.urlparse(s3_uri.strip())
+    if parsed.scheme != "s3" or not parsed.netloc:
+        raise ValueError(f"Invalid S3 URI: {s3_uri!r}")
+    prefix = parsed.path.lstrip("/")
+    if prefix and not prefix.endswith("/"):
+        prefix += "/"
+    return parsed.netloc, prefix
+
+
+def _find_device_columns(columns: list[str]) -> tuple[str | None, str | None]:
+    """Return (manufacturer_col, model_col) from a list of column names."""
+    mfr_col: str | None = None
+    model_col: str | None = None
+    for col in columns:
+        col_norm = str(col).lstrip("\ufeff").strip().lower()
+        if mfr_col is None and col_norm in _MANUFACTURER_COL_ALIASES:
+            mfr_col = col
+        elif model_col is None and col_norm in _MODEL_COL_ALIASES:
+            model_col = col
+    return mfr_col, model_col
+
+
+def _normalize_device_key(manufacturer: object, model: object) -> tuple[str, str] | None:
+    """Normalize a (manufacturer, model) pair to match Athena LOWER(TRIM(...)) keys."""
+    if pd.isna(manufacturer) or pd.isna(model):
+        return None
+    mfr = str(manufacturer).strip().lower()
+    mdl = str(model).strip().lower()
+    if not mfr or not mdl:
+        return None
+    return (mfr, mdl)
+
+
+def _extract_keys_from_dataframe(df: pd.DataFrame, source_label: str) -> set[tuple[str, str]]:
+    """Extract normalized (manufacturer, model) keys from a DataFrame."""
+    mfr_col, model_col = _find_device_columns(list(df.columns))
+    if mfr_col is None or model_col is None:
+        print(
+            f"Warning: Skipping {source_label} — missing manufacturer/model columns. "
+            f"Found: {list(df.columns)}"
+        )
+        return set()
+
+    keys: set[tuple[str, str]] = set()
+    for mfr, mdl in zip(df[mfr_col], df[model_col]):
+        key = _normalize_device_key(mfr, mdl)
+        if key is not None:
+            keys.add(key)
+    return keys
+
+
+def load_existing_devices_from_s3(
+    s3_client, s3_uri: str
+) -> tuple[set[tuple[str, str]], int]:
+    """
+    Scan all CSV/JSON files under an S3 folder URI and return
+    (set of normalized (manufacturer, model) keys, count of data files checked).
+    """
+    bucket, prefix = parse_s3_uri(s3_uri)
+    paginator = s3_client.get_paginator("list_objects_v2")
+
+    existing_keys: set[tuple[str, str]] = set()
+    files_checked = 0
+
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if key.endswith("/") or obj.get("Size", 0) == 0:
+                continue
+
+            key_lower = key.lower()
+            if not key_lower.endswith((".csv", ".csv.gz", ".json")):
+                print(f"  Skipping non-CSV/JSON object: s3://{bucket}/{key}")
+                continue
+
+            files_checked += 1
+            raw_bytes = s3_client.get_object(Bucket=bucket, Key=key)["Body"].read()
+
+            if key_lower.endswith(".json"):
+                parsed_json = json.loads(raw_bytes.decode("utf-8-sig", errors="replace"))
+                if isinstance(parsed_json, list):
+                    df_file = pd.DataFrame(parsed_json)
+                else:
+                    print(f"Warning: Skipping s3://{bucket}/{key} — JSON root is not a list.")
+                    continue
+            else:
+                compression = "gzip" if key_lower.endswith(".gz") else "infer"
+                df_file = pd.read_csv(
+                    io.BytesIO(raw_bytes),
+                    dtype=str,
+                    compression=compression,
+                    usecols=lambda col: str(col).lstrip("\ufeff").strip().lower()
+                    in _ALL_DEVICE_ID_ALIASES,
+                    encoding="utf-8-sig",
+                    encoding_errors="replace",
+                    on_bad_lines="skip",
+                )
+
+            file_keys = _extract_keys_from_dataframe(df_file, f"s3://{bucket}/{key}")
+            print(f"  Checked s3://{bucket}/{key}: {len(file_keys):,} unique device(s)")
+            existing_keys.update(file_keys)
+
+    return existing_keys, files_checked
+
+
+def filter_already_scraped_devices(
+    df: pd.DataFrame, existing_keys: set[tuple[str, str]]
+) -> tuple[pd.DataFrame, int]:
+    """Remove rows from df whose (manufacturer, model) key is in existing_keys."""
+    mfr_col, model_col = _find_device_columns(list(df.columns))
+    if mfr_col is None or model_col is None:
+        raise ValueError(
+            f"Input CSV is missing manufacturer/model columns. Found: {list(df.columns)}"
+        )
+
+    keep_mask = [
+        _normalize_device_key(mfr, mdl) not in existing_keys
+        for mfr, mdl in zip(df[mfr_col], df[model_col])
+    ]
+    filtered = df[keep_mask].reset_index(drop=True)
+    skipped_count = len(df) - len(filtered)
+    return filtered, skipped_count
 
 def generate_date_conditions(start_date: datetime.date, end_date: datetime.date) -> str:
     """Generate the SQL WHERE clause for the date range."""
@@ -138,6 +277,11 @@ def main():
     parser.add_argument("--end-date", required=True, help="End date in YYYY-MM-DD format")
     parser.add_argument("--limit", type=int, help="Optional limit for the number of devices to fetch and scrape.")
     parser.add_argument("--s3-filename", help="Optional custom filename for the final complete table in S3.")
+    parser.add_argument(
+        "--scrapped-s3-path",
+        default=DEFAULT_SCRAPPED_S3_PATH,
+        help="S3 folder URI whose files are checked before scraping to exclude already-scraped devices.",
+    )
     args = parser.parse_args()
 
     try:
@@ -261,7 +405,7 @@ FROM prod.device_features
         
     # 5. Validate downloaded CSV
     try:
-        df = pd.read_csv(csv_file_path)
+        df = pd.read_csv(csv_file_path, dtype=str, encoding="utf-8-sig")
         if len(df) == 0:
             print("No new devices found in this date range. Exiting.")
             sys.exit(0)
@@ -269,6 +413,46 @@ FROM prod.device_features
     except Exception as e:
         print(f"Error reading downloaded CSV: {e}")
         sys.exit(1)
+
+    # 5.5. Check all files in the S3 scrapped_data folder and filter out already-scraped devices
+    print(f"\nChecking already-scraped devices in {args.scrapped_s3_path}...")
+    try:
+        existing_devices, files_checked = load_existing_devices_from_s3(
+            s3_client, args.scrapped_s3_path
+        )
+    except Exception as e:
+        print(f"Error checking S3 folder {args.scrapped_s3_path}: {e}")
+        sys.exit(1)
+
+    if files_checked == 0:
+        print(
+            f"No CSV/JSON files found in {args.scrapped_s3_path}. "
+            f"Proceeding with all {len(df)} device(s)."
+        )
+    else:
+        print(
+            f"Checked {files_checked} file(s) in {args.scrapped_s3_path}; "
+            f"found {len(existing_devices):,} unique scraped device(s)."
+        )
+        try:
+            df, skipped_existing = filter_already_scraped_devices(df, existing_devices)
+        except Exception as e:
+            print(f"Error filtering devices against S3 folder: {e}")
+            sys.exit(1)
+
+        print(
+            f"Filtered out {skipped_existing:,} already-scraped device(s); "
+            f"{len(df):,} device(s) remaining to scrape."
+        )
+        if len(df) == 0:
+            print(
+                "All devices from Athena query already exist in scrapped_data S3 folder. "
+                "Nothing new to scrape. Exiting."
+            )
+            sys.exit(0)
+
+        df.to_csv(csv_file_path, index=False)
+        print(f"Updated input CSV for scraping: {csv_file_path}")
 
     # 6. Execute the LLM Scraper
     print("\nStarting the LLM Scraper...")
